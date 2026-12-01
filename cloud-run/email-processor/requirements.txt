@@ -3,6 +3,7 @@
 
 # LLM for classification
 langchain-anthropic>=0.3.0
+anthropic>=0.75.0  # direct SDK for Opus 5.5 (output_config effort)
 
 # Gmail API
 google-api-python-client>=2.0.0

@@ -279,13 +279,36 @@ CATEGORIES = {
         "class/teacher — these must stay in the inbox, so classify them 'other' even though "
         "they arrive as automated notification emails. Homeroom emails about OTHER "
         "grades/classes, or Homeroom account/product notifications with no kindergarten "
-        "message content, follow the normal rules above."
+        "message content, follow the normal rules above. ALWAYS classify as 'other', even when "
+        "automated or routine-looking: (1) anything from a school, daycare, PTO, school district or "
+        "class messaging app (e.g. Julia Green Elementary, Metro Nashville Public Schools, Remind, "
+        "Homeroom, TGS daily reports); (2) cost, billing or budget anomaly alerts (e.g. AWS Budgets, "
+        "AWS Cost Anomaly Detection, free-tier limit alerts); (3) failure notices of any kind (failed "
+        "CI/GitHub runs, failed payments, failed deliveries, service errors, shutdown or sunsetting "
+        "notices for a service the user uses)."
     ),
 }
+
+# Keep rules (Edward, 2026-12-01) must also block the 'noti' bucket, which is
+# where automated school/cost/failure mail used to land.
+CATEGORIES["noti"] += (
+    " Never use 'noti' for school/daycare mail, cost or budget alerts, or failure notices — "
+    "those are 'other'."
+)
 
 # Decisions answers below this confidence fall back to "other" (stay in inbox):
 # every other category archives or relabels, so "unsure" must mean "leave it".
 DECISIONS_MIN_CONFIDENCE = 0.6
+
+# Hybrid (CLASSIFIER=hybrid): Decisions screens every email. P(keep) is its
+# probability for the inbox categories (other + recruiting). Below the floor
+# it archives on its own, at/above the ceiling it keeps, and Opus 5.5 decides
+# the band in between (~12% of mail). Tuned 2026-12-01 on 500 emails Opus 4.6
+# had labeled: 4 of 207 inbox emails lost, ~4% of junk kept.
+HYBRID_ARCHIVE_BELOW = 0.02
+HYBRID_KEEP_AT = 0.5
+KEEP_CATEGORIES = ("other", "recruiting")
+OPUS55_MODEL = "claude-opus-5-5"
 DECISIONS_URL = "https://api.openai.com/v1/decisions"
 
 
@@ -296,9 +319,13 @@ def classify_email_claude(subject: str, sender: str, body: str) -> dict:
         raise ValueError("ANTHROPIC_API_KEY not set")
 
     llm = ChatAnthropic(model="claude-opus-4-6", api_key=api_key, max_tokens=500)
+    response = llm.invoke(_classification_prompt(subject, sender, body))
+    return _parse_classification(response.content)
 
+
+def _classification_prompt(subject: str, sender: str, body: str) -> str:
     categories = "\n\n".join(f"- {name}: {desc}" for name, desc in CATEGORIES.items())
-    prompt = f"""Classify this email by its PRIMARY PURPOSE into one of these categories:
+    return f"""Classify this email by its PRIMARY PURPOSE into one of these categories:
 
 {categories}
 
@@ -310,9 +337,34 @@ Body: {body[:2000]}
 Respond with JSON only:
 {{"category": "...", "confidence": 0.0-1.0, "reason": "brief explanation"}}"""
 
-    response = llm.invoke(prompt)
-    content = response.content.strip()
 
+def classify_email_opus55(subject: str, sender: str, body: str) -> dict:
+    """Classify with Claude Opus 5.5 at low effort (the hybrid's tie-breaker).
+
+    Opus 5.5 always thinks and thinking counts against max_tokens, hence the
+    headroom. Low effort matched medium/high in the 2026-12-01 backtest.
+    A refusal keeps the email in the inbox.
+    """
+    import anthropic
+
+    api_key = os.getenv("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise ValueError("ANTHROPIC_API_KEY not set")
+    client = anthropic.Anthropic(api_key=api_key)
+    response = client.messages.create(
+        model=OPUS55_MODEL,
+        max_tokens=4000,
+        output_config={"effort": "low"},
+        messages=[{"role": "user", "content": _classification_prompt(subject, sender, body)}],
+    )
+    if response.stop_reason == "refusal":
+        return {"category": "other", "confidence": 0.0, "reason": "opus55: refusal, kept in inbox"}
+    text = "".join(block.text for block in response.content if block.type == "text")
+    return _parse_classification(text)
+
+
+def _parse_classification(content: str) -> dict:
+    content = content.strip()
     try:
         if "```" in content:
             content = content.split("```")[1]
@@ -351,6 +403,22 @@ def classify_email_decisions(subject: str, sender: str, body: str) -> dict:
     Same return shape as classify_email_claude. The answer can only be one of
     CATEGORIES; refusals and low-confidence answers become "other".
     """
+    answer = _decisions_answer(subject, sender, body)
+    if answer.get("type") != "choice":
+        return {"category": "other", "confidence": 0.0, "reason": "decisions: refusal"}
+
+    probs = sorted(answer.get("probabilities", []), key=lambda p: -p["probability"])[:3]
+    reason = "decisions: " + ", ".join(f"{p['value']}={p['probability']:.2f}" for p in probs)
+    confidence = float(answer.get("confidence", 0.0))
+    category = answer["choice"]
+    if category not in CATEGORIES or confidence < DECISIONS_MIN_CONFIDENCE:
+        reason += f" (low confidence for {category}, kept in inbox)"
+        category = "other"
+    return {"category": category, "confidence": confidence, "reason": reason}
+
+
+def _decisions_answer(subject: str, sender: str, body: str) -> dict:
+    """The raw Decisions answer (choice, confidence, per-category probabilities)."""
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise ValueError("OPENAI_API_KEY not set")
@@ -372,27 +440,55 @@ def classify_email_decisions(subject: str, sender: str, body: str) -> dict:
             ],
         },
     )
-    answer = result["answers"][0]
-    if answer.get("type") != "choice":
-        return {"category": "other", "confidence": 0.0, "reason": "decisions: refusal"}
+    return result["answers"][0]
 
-    probs = sorted(answer.get("probabilities", []), key=lambda p: -p["probability"])[:3]
-    reason = "decisions: " + ", ".join(f"{p['value']}={p['probability']:.2f}" for p in probs)
-    confidence = float(answer.get("confidence", 0.0))
-    category = answer["choice"]
-    if category not in CATEGORIES or confidence < DECISIONS_MIN_CONFIDENCE:
-        reason += f" (low confidence for {category}, kept in inbox)"
-        category = "other"
-    return {"category": category, "confidence": confidence, "reason": reason}
+
+def classify_email_hybrid(subject: str, sender: str, body: str) -> dict:
+    """Decisions screens; Opus 5.5 decides only the uncertain band.
+
+    Any Decisions failure (or refusal) falls through to Opus 5.5, so an outage
+    costs money, never an archived email.
+    """
+    try:
+        answer = _decisions_answer(subject, sender, body)
+    except Exception as e:
+        result = classify_email_opus55(subject, sender, body)
+        result["route"] = f"opus55 (decisions failed: {str(e)[:100]})"
+        return result
+    if answer.get("type") != "choice":
+        result = classify_email_opus55(subject, sender, body)
+        result["route"] = "opus55 (decisions refusal)"
+        return result
+
+    probs = {p["value"]: p["probability"] for p in answer.get("probabilities", [])}
+    p_keep = sum(probs.get(c, 0.0) for c in KEEP_CATEGORIES)
+    top = ", ".join(f"{k}={v:.2f}" for k, v in sorted(probs.items(), key=lambda kv: -kv[1])[:3])
+
+    if p_keep >= HYBRID_KEEP_AT:
+        category = max(KEEP_CATEGORIES, key=lambda c: probs.get(c, 0.0))
+        return {"category": category, "confidence": p_keep, "p_keep": p_keep,
+                "route": "decisions-keep", "reason": f"decisions: {top}"}
+    if p_keep < HYBRID_ARCHIVE_BELOW:
+        archive = {k: v for k, v in probs.items() if k not in KEEP_CATEGORIES and k in CATEGORIES}
+        category = max(archive, key=archive.get) if archive else "other"
+        return {"category": category, "confidence": 1 - p_keep, "p_keep": p_keep,
+                "route": "decisions-archive", "reason": f"decisions: {top}"}
+
+    result = classify_email_opus55(subject, sender, body)
+    result["p_keep"] = p_keep
+    result["route"] = "opus55"
+    return result
 
 
 def classify_email(subject: str, sender: str, body: str) -> dict:
-    """Classify with the backend chosen by CLASSIFIER: claude (default), shadow, decisions.
+    """Classify with the backend chosen by CLASSIFIER: claude (default), shadow, decisions, hybrid.
 
     shadow acts on Claude's answer but also asks Decisions and attaches its
     answer under "shadow" for comparison. A shadow failure never fails the run.
     """
     mode = os.getenv("CLASSIFIER", "claude")
+    if mode == "hybrid":
+        return classify_email_hybrid(subject, sender, body)
     if mode == "decisions":
         return classify_email_decisions(subject, sender, body)
 

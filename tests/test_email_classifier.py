@@ -159,3 +159,51 @@ class TestMainSafety:
         assert code == 0
         apply_label.assert_not_called()
         send_email.assert_not_called()
+
+
+class TestHybrid:
+    """CLASSIFIER=hybrid: Decisions screens, Opus 5.5 decides the uncertain band."""
+
+    @staticmethod
+    def _answer(**probs):
+        return {"type": "choice", "choice": max(probs, key=probs.get),
+                "probabilities": [{"value": k, "probability": v} for k, v in probs.items()]}
+
+    def _classify(self, answer=None, error=None, opus=None):
+        opus = opus or {"category": "other", "confidence": 0.9, "reason": "opus"}
+        dec = patch.object(processor, "_decisions_answer", side_effect=error, return_value=answer)
+        with dec, patch.object(processor, "classify_email_opus55", return_value=dict(opus)) as o55, \
+                patch.dict("os.environ", {"CLASSIFIER": "hybrid"}):
+            return processor.classify_email("s", "f", "b"), o55
+
+    def test_confident_junk_archives_without_opus(self):
+        result, o55 = self._classify(self._answer(marketing=0.97, other=0.01, noti=0.02))
+        assert result["category"] == "marketing" and result["route"] == "decisions-archive"
+        o55.assert_not_called()
+
+    def test_confident_keep_stays_without_opus(self):
+        result, o55 = self._classify(self._answer(other=0.4, recruiting=0.3, marketing=0.3))
+        assert result["category"] == "other" and result["route"] == "decisions-keep"
+        o55.assert_not_called()
+
+    def test_uncertain_band_goes_to_opus(self):
+        result, o55 = self._classify(self._answer(noti=0.9, other=0.1),
+                                     opus={"category": "noti", "confidence": 0.8, "reason": "x"})
+        o55.assert_called_once()
+        assert result["category"] == "noti" and result["route"] == "opus55"
+        assert abs(result["p_keep"] - 0.1) < 1e-9
+
+    def test_decisions_failure_falls_back_to_opus(self):
+        result, o55 = self._classify(error=RuntimeError("Decisions API 500"))
+        o55.assert_called_once()
+        assert result["route"].startswith("opus55 (decisions failed")
+
+    def test_decisions_refusal_falls_back_to_opus(self):
+        result, o55 = self._classify({"type": "refusal"})
+        o55.assert_called_once()
+
+
+def test_keep_rules_in_prompt():
+    prompt = processor._classification_prompt("s", "f", "b")
+    assert "Julia Green Elementary" in prompt and "AWS Budgets" in prompt and "failure notices" in prompt
+    assert "Never use 'noti' for school" in processor.CATEGORIES["noti"]
