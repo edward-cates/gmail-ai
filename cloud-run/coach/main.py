@@ -1706,13 +1706,25 @@ def run_agent(client, trello, trace_id, system_prompt, user_message, tools=None)
     messages = [{"role": "user", "content": user_message}]
 
     for iteration in range(25):
+        # Automatic prompt caching: each iteration resends tools + system +
+        # the whole conversation so far, so cache the prefix and pay ~10% for
+        # the repeat. Sent via extra_body so it works on any SDK version.
         response = client.messages.create(
             model=MODEL,
             max_tokens=8000,
             system=system_prompt,
             tools=tools,
             messages=messages,
+            extra_body={"cache_control": {"type": "ephemeral"}},
         )
+        usage = response.usage
+        log_structured(trace_id, "agent_usage", metadata={
+            "iteration": iteration + 1,
+            "input_tokens": int(usage.input_tokens or 0),
+            "output_tokens": int(usage.output_tokens or 0),
+            "cache_read": int(getattr(usage, "cache_read_input_tokens", 0) or 0),
+            "cache_write": int(getattr(usage, "cache_creation_input_tokens", 0) or 0),
+        })
 
         if response.stop_reason == "end_turn":
             log_structured(trace_id, "agent_complete", metadata={
