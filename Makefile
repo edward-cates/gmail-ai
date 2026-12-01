@@ -1,4 +1,4 @@
-.PHONY: help run-dashboard check-logs check-job-logs check-function-logs deploy-function deploy-function-force deploy-watch-renewal deploy-email-processor deploy-unsubscribe-service deploy-slack-processor deploy-slack-function deploy-slack-batch-trigger deploy-sms-coach deploy-sms-function deploy-sms-morning-trigger setup-sms-scheduler deploy-coach deploy-coach-webhook deploy-coach-morning-trigger setup-coach-scheduler deploy-archive-summaries setup-archive-scheduler deploy-newsletter-digest deploy-newsletter-digest-trigger setup-newsletter-digest-scheduler check-newsletter-digest-logs test-email-processor test-unsubscribe-service test-slack-processor test-sms-coach test-coach test-newsletter-digest test-functions test-dashboard test-unit test setup-scheduler setup-slack-scheduler watch-build lint validate delete-trello-cards check-sms-logs check-sms-function-logs check-coach-logs check-coach-function-logs
+.PHONY: help run-dashboard check-logs check-job-logs check-function-logs deploy-function deploy-function-force deploy-watch-renewal deploy-email-processor deploy-unsubscribe-service deploy-slack-processor deploy-slack-function deploy-slack-batch-trigger deploy-sms-coach deploy-sms-function deploy-sms-morning-trigger setup-sms-scheduler deploy-coach deploy-coach-webhook deploy-coach-morning-trigger setup-coach-scheduler deploy-archive-summaries setup-archive-scheduler deploy-newsletter-digest deploy-newsletter-digest-trigger setup-newsletter-digest-scheduler check-newsletter-digest-logs test-email-processor test-unsubscribe-service test-slack-processor test-sms-coach test-coach test-newsletter-digest test-functions test-dashboard test-unit test setup-scheduler setup-slack-scheduler watch-build lint validate delete-trello-cards check-sms-logs check-sms-function-logs check-coach-logs check-coach-function-logs deploy-triage-replay setup-triage-replay-scheduler
 
 PROJECT_ID = neat-simplicity-486023-a4
 PROJECT_NUMBER = 543519381062
@@ -503,6 +503,31 @@ deploy-newsletter-digest:
 		--set-secrets="ANTHROPIC_API_KEY=anthropic-api-key:latest" \
 		--project=$(PROJECT_ID) && \
 	echo "✓ newsletter-digest job deployed!"
+
+deploy-triage-replay:
+	@echo "Deploying triage-replay job..."
+	@SERVICE_ACCOUNT=$$(gcloud iam service-accounts list --project=$(PROJECT_ID) --filter="email:*-compute@developer.gserviceaccount.com" --format="value(email)" | head -1) && \
+	gcloud run jobs deploy triage-replay \
+		--source=cloud-run/triage-replay \
+		--region=$(REGION) \
+		--task-timeout=300s \
+		--memory=512Mi \
+		--cpu=1 \
+		--max-retries=1 \
+		--service-account="$$SERVICE_ACCOUNT" \
+		--set-env-vars="GMAIL_AI_STORAGE_BUCKET=gmail-ai-logs,GMAIL_AI_PROJECT_ID=$(PROJECT_ID)" \
+		--project=$(PROJECT_ID) && \
+	echo "✓ triage-replay job deployed!"
+
+# Cloud Scheduler runs the job directly through the Cloud Run Admin API (9 PM Central).
+setup-triage-replay-scheduler:
+	@SERVICE_ACCOUNT=$$(gcloud iam service-accounts list --project=$(PROJECT_ID) --filter="email:*-compute@developer.gserviceaccount.com" --format="value(email)" | head -1) && \
+	gcloud scheduler jobs create http triage-replay-nightly \
+		--location=$(REGION) --schedule="0 21 * * *" --time-zone="America/Chicago" \
+		--uri="https://run.googleapis.com/v2/projects/$(PROJECT_ID)/locations/$(REGION)/jobs/triage-replay:run" \
+		--http-method=POST --oauth-service-account-email="$$SERVICE_ACCOUNT" \
+		--project=$(PROJECT_ID) && \
+	echo "✓ triage-replay scheduled for 9 PM Central"
 
 deploy-newsletter-digest-trigger:
 	@echo "Deploying newsletter digest trigger Cloud Function..."
